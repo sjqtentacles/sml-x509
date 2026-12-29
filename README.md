@@ -156,7 +156,7 @@ dates, SAN, basicConstraints, keyUsage/extKeyUsage), that RSA signatures
 **verify TRUE against the real issuer keys** (PKCS#1 v1.5 and PSS), that a
 tampered tbsCertificate and a tampered signature both verify **FALSE**, that an
 expired certificate is rejected given an injected "now" past `notAfter`, and
-that a full chain validates — **179 checks, identical under MLton and Poly/ML**.
+that a full chain validates — **182 checks, identical under MLton and Poly/ML**.
 
 ## Build
 

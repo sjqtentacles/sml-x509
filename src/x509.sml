@@ -256,11 +256,20 @@ struct
       else (unused, String.extract (c, 1, NONE))
     end
 
-  (* a BIT STRING that holds whole octets: a signature or a public key *)
+  (* a BIT STRING as octets.  Signatures and keys have no unused bits; if there
+     are some, the bits are shifted right over them, as a number, so that such a
+     signature is not taken for the one with whole octets *)
   fun octetsOf (s, n) =
-    case bitStringOf (s, n) of
-      (0, octets) => octets
-    | _ => raise X509 "BIT STRING is not whole octets"
+    let
+      val (unused, octets) = bitStringOf (s, n)
+      fun pow2 0 = 1 | pow2 k = 2 * pow2 (k - 1)
+      val low = pow2 unused
+      fun shifted i =
+        let val above = if i = 0 then 0 else byteAt (octets, i - 1) mod low
+        in Char.chr (above * (256 div low) + byteAt (octets, i) div low) end
+    in
+      if unused = 0 then octets else CharVector.tabulate (String.size octets, shifted)
+    end
 
   val b256 = BigInt.fromInt 256
   fun bigUnsigned bytes =
@@ -363,10 +372,10 @@ struct
           end
     in go 0 end
 
-  (* X.680 PrintableString, plus the "*" and "&" that certificates in use have
-     and that Go's parser lets through too *)
-  fun isPrintable c =
-    Char.isAlphaNum c orelse Char.contains " '()+,-./:=?*&" c
+  (* X.680 leaves "@", "_", "*", "&" and other ASCII symbols out of
+     PrintableString, but certificates in use have them; only control
+     characters and octets over 7E are refused *)
+  fun isPrintable c = c >= #" " andalso c <= #"~"
 
   (* An attribute value as UTF-8.  TeletexString is read as Latin-1, which is
      what issuers put there.  Types that are not strings stay raw. *)

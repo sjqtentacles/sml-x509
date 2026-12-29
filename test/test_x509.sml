@@ -364,7 +364,9 @@ struct
       bad "UTF8String overlong" (12, [0xC0, 0x80]);
       bad "UTF8String surrogate" (12, [0xED, 0xA0, 0x80]);
       bad "UTF8String truncated" (12, [65, 0xE2, 0x82]);
-      bad "PrintableString with @" (19, chars "a@b");
+      reads "PrintableString with @ _ * &" (19, chars "*.a_b@c & d", "*.a_b@c & d");
+      bad "PrintableString with a NUL" (19, [97, 0, 98]);
+      bad "PrintableString with a high octet" (19, [97, 0xE9]);
       bad "IA5String with a high octet" (22, [0xE9])
     end
 
@@ -395,7 +397,11 @@ struct
       bad "fourth element in Certificate" (certEnd (tlv (3, str 0), [tlv (5, "")]));
       bad "OCTET STRING as signature" (certEnd (tlv (4, str 0), []));
       bad "signature without the unused-bits octet" (certEnd (tlv (3, ""), []));
-      bad "signature with unused bits" (certEnd (tlv (3, bytes [4, 0xF0]), []));
+      checkString "signature with 4 unused bits is shifted right"
+        (bytes [0x0A, 0xBC], X509.signatureValue
+                               (X509.parse (certEnd (tlv (3, bytes [4, 0xAB, 0xC0]), []))));
+      bad "signature with unused bits that are not zero"
+        (certEnd (tlv (3, bytes [4, 0xF1]), []));
       bad "signature with 9 unused bits" (certEnd (tlv (3, bytes [9, 0]), []));
       bad "version 4" (certFront [tlv (0xA0, tlv (2, str 3)), serial1]);
       bad "negative version" (certFront [tlv (0xA0, tlv (2, str 255)), serial1]);

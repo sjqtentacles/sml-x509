@@ -131,7 +131,8 @@ sig
   (* The verbatim DER of the subjectPublicKeyInfo (suitable for
      [Rsa.decodeSpkiDer]). *)
   val subjectPublicKeyInfoDer : cert -> string
-  (* The signature BIT STRING contents (the signature value bytes). *)
+  (* The signature BIT STRING contents (the signature value bytes), shifted
+     right if the BIT STRING does not hold whole octets. *)
   val signatureValue   : cert -> string
 
   (* ---- public key ---- *)
