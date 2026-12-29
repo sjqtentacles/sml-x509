@@ -24,12 +24,15 @@ It is the PKI capstone of the sjqtentacles ecosystem, sitting on top of
 - **RSA signature verification** — `verifySignature {cert, issuer}` checks the
   certificate's signature against the issuer's RSA public key. Both
   **RSASSA-PKCS1-v1_5** and **RSASSA-PSS** are supported; the hash and (for PSS)
-  the salt length are read from the certificate's signatureAlgorithm.
+  the salt length are read from the certificate's signatureAlgorithm. PSS with a
+  hash other than SHA-1/256/512, or an MGF1 hash that differs from the message
+  hash, returns `Unsupported`.
   `verifySelfSigned` is the self-signed special case.
 - **Path / chain validation** — `verifyChain {cert, intermediates, roots, time}`
   walks leaf → intermediates → a trusted self-signed root, checking
   issuer/subject linkage, the validity window against the injected `time`, the
-  CA flag in basicConstraints, and the RSA signature on every link.
+  CA flag and path length in basicConstraints, and the RSA signature on every
+  link. Every root and intermediate with a matching name is tried.
 - **Exact signed bytes** — signatures cover the *verbatim* DER of the
   tbsCertificate, which a decode/re-encode round trip may not reproduce. The
   parser captures the original byte-slice, so verification is exact.
@@ -136,6 +139,10 @@ Real certificates, committed under [`test/fixtures/`](test/fixtures/):
   `intermediate.crt` (CA, `pathlen:0`), `leaf.crt` (end-entity with SAN dnsNames,
   PKCS#1 v1.5) and `leafpss.crt` (end-entity signed with **RSASSA-PSS**,
   sha256/mgf1-sha256, salt 32).
+- A second OpenSSL chain (`path*.crt`, RSA-1024) for path-length checks, two
+  certificates that reuse the first chain's CA names with other keys
+  (`rootb.crt`, `interb.crt`), and two self-signed PSS certificates with
+  parameters the library does not support (`psssha384.crt`, `pssmgfsha1.crt`).
 - A self-signed **P-256** cert (`ec.crt`) — parses; ECDSA verification returns
   `Unsupported`.
 - The real, well-known **ISRG Root X1** (`isrgrootx1.pem`, RSA-4096, the
@@ -147,7 +154,7 @@ dates, SAN, basicConstraints, keyUsage/extKeyUsage), that RSA signatures
 **verify TRUE against the real issuer keys** (PKCS#1 v1.5 and PSS), that a
 tampered tbsCertificate and a tampered signature both verify **FALSE**, that an
 expired certificate is rejected given an injected "now" past `notAfter`, and
-that a full chain validates — **53 checks, identical under MLton and Poly/ML**.
+that a full chain validates — **113 checks, identical under MLton and Poly/ML**.
 
 ## Build
 

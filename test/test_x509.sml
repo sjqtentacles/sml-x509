@@ -173,6 +173,240 @@ struct
         (X509.verifyChain { cert = root, intermediates = []
                           , roots = [root], time = tValid } = X509.ChainOk) )
 
+  (* ---- malformed and boundary DER ---- *)
+
+  fun str n = String.str (Char.chr n)
+  fun bytes ns = String.concat (List.map str ns)
+  fun setByte (s, i, b) =
+    String.substring (s, 0, i) ^ str b ^ String.extract (s, i + 1, NONE)
+
+  (* one DER element (contents under 65536 octets) *)
+  fun tlv (tag, body) =
+    let val n = String.size body
+    in str tag
+       ^ (if n < 128 then str n
+          else if n < 256 then bytes [0x81, n]
+          else bytes [0x82, n div 256, n mod 256])
+       ^ body
+    end
+  fun sq parts = tlv (0x30, String.concat parts)
+
+  val oidSha1   = tlv (6, bytes [0x2B, 0x0E, 0x03, 0x02, 0x1A])
+  fun oidSha2 n = tlv (6, bytes [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, n])
+  fun oidPkcs1 n = tlv (6, bytes [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, n])
+  val sha256Rsa = sq [oidPkcs1 11, tlv (5, "")]
+
+  (* the smallest certificate the parser accepts, with a given
+     AlgorithmIdentifier, notBefore element and SPKI algorithm OID *)
+  fun mini (alg, notBefore, keyOid) =
+    sq [ sq [ tlv (2, str 1), alg, sq []
+            , sq [notBefore, tlv (24, "21261231235959Z")]
+            , sq [], sq [sq [keyOid], tlv (3, str 0)] ]
+       , alg, tlv (3, str 0) ]
+
+  fun rejects der =
+    (ignore (X509.parse der); false) handle X509.X509 _ => true | _ => false
+
+  fun suiteTimeForms () =
+    let
+      fun cert (tag, text) = mini (sha256Rsa, tlv (tag, text), oidPkcs1 1)
+      fun reads (tag, text) =
+        X509.timeToString (X509.notBefore (X509.parse (cert (tag, text))))
+      fun bad name (tag, text) = check name (rejects (cert (tag, text)))
+    in
+      section "time forms and ranges";
+      checkString "UTCTime 49 is 2049" ("2049-12-31T23:59:59Z", reads (23, "491231235959Z"));
+      checkString "UTCTime 50 is 1950" ("1950-01-01T00:00:00Z", reads (23, "500101000000Z"));
+      checkString "UTCTime 29 February 2024" ("2024-02-29T00:00:00Z", reads (23, "240229000000Z"));
+      checkString "GeneralizedTime 29 February 2000"
+        ("2000-02-29T12:34:56Z", reads (24, "20000229123456Z"));
+      bad "empty time" (23, "");
+      bad "month 13, day 45" (23, "2613450045xyZ");
+      bad "zone offset instead of Z" (23, "260622004517+0100");
+      bad "UTCTime without Z" (23, "260622004517");
+      bad "UTCTime without seconds" (23, "2606220045Z");
+      bad "UTCTime with trailing bytes" (23, "260622004517ZZ");
+      bad "non-digit" (23, "26062200451:Z");
+      bad "month 0" (23, "260022004517Z");
+      bad "month 13" (23, "261322004517Z");
+      bad "day 0" (23, "260600004517Z");
+      bad "31 June" (23, "260631004517Z");
+      bad "29 February 2023" (23, "230229000000Z");
+      bad "29 February 2100" (24, "21000229000000Z");
+      bad "hour 24" (23, "260622240000Z");
+      bad "minute 60" (23, "260622006000Z");
+      bad "second 60" (23, "260622000060Z");
+      bad "fractional seconds" (24, "20260622004517.5Z");
+      bad "UTCTime text under the GeneralizedTime tag" (24, "260622004517Z");
+      check "leaf.crt with the notBefore length set to 0"
+        (rejects (setByte (derOf leafPem, 135, 0)))
+    end
+
+  fun suiteDerBounds () =
+    let
+      val t = tlv (23, "260622004517Z")
+      fun keyed arcs = mini (sha256Rsa, t, tlv (6, bytes arcs))
+      fun keyArcs arcs =
+        case X509.publicKeyAlg (X509.parse (keyed arcs)) of
+          X509.UnknownKeyAlg oid => oid
+        | _ => []
+      val leafDer = derOf leafPem
+      (* the extensions SEQUENCE header, 0x30 0x81 189 *)
+      val extHdr = bytes [0x30, 0x81, 189]
+      fun find i = if String.substring (leafDer, i, 3) = extHdr then i else find (i + 1)
+    in
+      section "DER bounds";
+      check "length 80 00 00 00 (over 31 bits)"
+        (rejects (bytes [0x30, 0x84, 0x80, 0, 0, 0, 0xFF]));
+      check "length ff ff ff ff" (rejects (bytes [0x30, 0x84, 255, 255, 255, 255, 0]));
+      check "length 7f ff ff ff (31 bits, over the input)"
+        (rejects (bytes [0x30, 0x84, 127, 255, 255, 255, 0]));
+      check "five-octet length" (rejects (bytes [0x30, 0x85, 1, 0, 0, 0, 0, 0]));
+      check "tag number over 31 bits"
+        (rejects (bytes [0x3F, 0x88, 0x80, 0x80, 0x80, 0x00, 0x00]));
+      checkIntList "OID arc 2147483647"
+        ([1, 3, 2147483647], keyArcs [43, 0x87, 0xFF, 0xFF, 0xFF, 0x7F]);
+      check "OID arc 2147483648" (rejects (keyed [43, 0x88, 0x80, 0x80, 0x80, 0x00]));
+      check "OID 2.25.4294967296"
+        (rejects (keyed [0x69, 0x90, 0x80, 0x80, 0x80, 0x00]));
+      check "child running past its parent"
+        (rejects (setByte (leafDer, find 0 + 2, 184)));
+      check "inner and outer signature algorithms differ"
+        (let
+           fun certWith outer =
+             sq [ sq [ tlv (2, str 1), sha256Rsa, sq [], sq [t, t]
+                     , sq [], sq [sq [oidPkcs1 1], tlv (3, str 0)] ]
+                , outer, tlv (3, str 0) ]
+         in not (rejects (certWith sha256Rsa))
+            andalso rejects (certWith (sq [oidPkcs1 13, tlv (5, "")]))
+            andalso rejects (certWith (sq [oidPkcs1 11]))
+         end)
+    end
+
+  fun suitePssParams () =
+    let
+      fun ctx (n, body) = tlv (0xA0 + n, body)
+      fun algOf params =
+        X509.signatureAlg (X509.parse
+          (mini (sq [oidPkcs1 10, sq params], tlv (23, "260622004517Z"), oidPkcs1 1)))
+      fun hash h = ctx (0, sq [h, tlv (5, "")])
+      fun mgf h = ctx (1, sq [oidPkcs1 8, sq [h, tlv (5, "")]])
+      fun salt n = ctx (2, tlv (2, str n))
+      fun trailer n = ctx (3, tlv (2, str n))
+      val sha256 = oidSha2 1 and sha384 = oidSha2 2 and sha512 = oidSha2 3
+      val unknown = X509.UnknownSigAlg [1,2,840,113549,1,1,10]
+      fun pss (h, n) = X509.RsaPss { hash = h, saltLen = n }
+      fun unsupported pem =
+        case X509.verifySelfSigned (one pem) of X509.Unsupported _ => true | _ => false
+    in
+      section "RSASSA-PSS parameters";
+      check "defaults are SHA-1, salt 20" (algOf [] = pss (Rsa.SHA1, 20));
+      check "sha512 with mgf1-sha512"
+        (algOf [hash sha512, mgf sha512, salt 64] = pss (Rsa.SHA512, 64));
+      check "explicit trailer 1"
+        (algOf [hash sha256, mgf sha256, salt 32, trailer 1] = pss (Rsa.SHA256, 32));
+      check "trailer 2" (algOf [hash sha256, mgf sha256, salt 32, trailer 2] = unknown);
+      check "sha384" (algOf [hash sha384, mgf sha384, salt 48] = unknown);
+      check "sha256 with mgf1-sha512" (algOf [hash sha256, mgf sha512, salt 32] = unknown);
+      check "sha256 with the default mgf1-sha1" (algOf [hash sha256, salt 32] = unknown);
+      check "default sha1 with mgf1-sha256" (algOf [mgf sha256] = unknown);
+      check "mask function other than MGF1"
+        (algOf [hash oidSha1, ctx (1, sq [oidPkcs1 9, sq [oidSha1]])] = unknown);
+      check "OpenSSL sha384 PSS certificate is unsupported, not Failed"
+        (unsupported pssSha384Pem);
+      check "OpenSSL sha256/mgf1-sha1 PSS certificate is unsupported, not Failed"
+        (unsupported pssMgfSha1Pem)
+    end
+
+  fun suiteChainSearch () =
+    let
+      val rootB = one rootBPem and interB = one interBPem
+      val pRoot = one pathRootPem
+      val pInter0 = one pathInter0Pem and pInter1 = one pathInter1Pem
+      val pSub = one pathSubPem and pLeaf = one pathLeafPem
+      val pSelf = one pathSelfPem and pSelfLeaf = one pathSelfLeafPem
+      fun chain (cert, intermediates, roots) =
+        X509.verifyChain { cert = cert, intermediates = intermediates
+                         , roots = roots, time = tValid }
+      fun ok r = r = X509.ChainOk
+      fun bad r = case r of X509.ChainError _ => true | _ => false
+    in
+      section "chain search and path length";
+      check "same-named root with another key first" (ok (chain (inter, [], [rootB, root])));
+      check "same-named root with another key last" (ok (chain (inter, [], [root, rootB])));
+      check "only the wrong same-named root" (bad (chain (inter, [], [rootB])));
+      check "same-named intermediate with another key first"
+        (ok (chain (leaf, [interB, inter], [rootB, root])));
+      check "only the wrong same-named intermediate"
+        (bad (chain (leaf, [interB], [rootB, root])));
+      check "pathlen:0 CA followed by another CA"
+        (chain (pLeaf, [pSub, pInter0], [pRoot])
+         = X509.ChainError "path length constraint exceeded");
+      check "pathlen:1 CA followed by another CA" (ok (chain (pLeaf, [pSub, pInter1], [pRoot])));
+      check "both CA certificates offered, the pathlen:1 one is found"
+        (ok (chain (pLeaf, [pSub, pInter0, pInter1], [pRoot])));
+      check "pathlen:0 CA may issue a CA that is itself the target"
+        (ok (chain (pSub, [pInter0], [pRoot])));
+      check "a pathlen:0 trust anchor is limited too"
+        (bad (chain (pLeaf, [pSub], [pInter0]))
+         andalso ok (chain (pSub, [], [pInter0])));
+      check "a self-issued CA does not count against pathlen:0"
+        (ok (chain (pSelfLeaf, [pSelf, pInter0], [pRoot])));
+      check "a self-issued CA without a root ends with an error"
+        (bad (chain (pSelfLeaf, [pSelf, pInter0], [])))
+    end
+
+  (* Hostile inputs: many cross-certificates between two names.  Work is
+     bounded, so these finish at once; an unbounded search takes hours. *)
+  fun suiteHostileChains () =
+    let
+      fun keyFrom seed =
+        let val state = ref (seed : int)
+            fun next () = ( state := (!state * 75 + 74) mod 65537
+                          ; Char.chr (!state mod 256) )
+        in Rsa.generate { bits = 512, e = BigInt.fromInt 65537
+                        , randomBytes = fn n => CharVector.tabulate (n, fn _ => next ()) }
+        end
+      val ka = keyFrom 1 and kb = keyFrom 2
+      fun dn text = sq [tlv (0x31, sq [tlv (6, bytes [85, 4, 3]), tlv (12, text)])]
+      val isCa = tlv (0xA3, sq [sq [ tlv (6, bytes [85, 29, 19])
+                                   , tlv (4, sq [tlv (1, str 255)]) ]])
+      fun certOf (serial, subject, issuer, spki, sign) =
+        let val tbs = sq [ tlv (0xA0, tlv (2, str 2)), tlv (2, bytes [1, serial div 256, serial mod 256])
+                         , sha256Rsa, dn issuer
+                         , sq [tlv (23, "260101000000Z"), tlv (23, "300101000000Z")]
+                         , dn subject, spki, isCa ]
+        in X509.parse (sq [tbs, sha256Rsa, tlv (3, str 0 ^ sign tbs)]) end
+      fun signer (k : Rsa.keypair) tbs =
+        Rsa.sign { priv = #priv k, hash = Rsa.SHA256, msg = tbs }
+      val spkiA = Rsa.encodeSpkiDer (#pub ka) and spkiB = Rsa.encodeSpkiDer (#pub kb)
+      val leafA = certOf (1, "leaf", "A", spkiB, signer ka)
+      val rootR = certOf (2, "R", "R", spkiA, signer ka)
+      fun many k f = List.tabulate (k, f)
+      val aByB = many 40 (fn i => certOf (100 + i, "A", "B", spkiA, signer kb))
+      val bByA = many 40 (fn i => certOf (300 + i, "B", "A", spkiB, signer ka))
+      val bByR = certOf (500, "B", "R", spkiB, signer ka)
+      (* same name as B, a different key each, none of which signed anything *)
+      val fakeB = many 20 (fn i =>
+        certOf (600 + i, "B", "R"
+               , Rsa.encodeSpkiDer { n = BigInt.add (#n (#pub kb), BigInt.fromInt (2 * i + 2))
+                                   , e = BigInt.fromInt 65537 }
+               , fn _ => "bad"))
+      fun chain intermediates =
+        X509.verifyChain { cert = leafA, intermediates = intermediates
+                         , roots = [rootR], time = tValid }
+    in
+      section "hostile cross-certificates";
+      check "40 + 40 cross-certificates without a root are rejected"
+        (case chain (aByB @ bByA) of X509.ChainError _ => true | _ => false);
+      check "a real path behind 40 + 40 cross-certificates is found"
+        (chain (aByB @ bByA @ [bByR]) = X509.ChainOk);
+      check "many keys under one name hit the signature limit"
+        (chain (aByB @ fakeB) = X509.ChainError "too many signature checks");
+      check "a real path behind some wrong keys is found"
+        (chain (hd aByB :: fakeB @ [bByR]) = X509.ChainOk)
+    end
+
   fun suiteTimeCompare () =
     ( section "time comparison"
     ; check "notBefore < notAfter" (X509.compareTime (X509.notBefore leaf, X509.notAfter leaf) = LESS)
@@ -194,6 +428,11 @@ struct
     ; suiteVerify ()
     ; suiteTamper ()
     ; suiteChain ()
+    ; suiteChainSearch ()
+    ; suiteHostileChains ()
+    ; suiteTimeForms ()
+    ; suiteDerBounds ()
+    ; suitePssParams ()
     ; suiteTimeCompare ()
     ; suitePemMulti () )
 end
