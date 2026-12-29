@@ -283,6 +283,160 @@ struct
          end)
     end
 
+  (* ---- certificates built field by field ---- *)
+
+  val keyInfo = sq [sq [oidPkcs1 1, tlv (5, "")], tlv (3, str 0)]
+  val twoTimes = sq [tlv (23, "260622004517Z"), tlv (23, "270622004517Z")]
+  val v3 = tlv (0xA0, tlv (2, str 2))
+  val serial1 = tlv (2, str 1)
+  (* [front]: version and serial; [tail]: what follows the SPKI *)
+  fun certParts { front, subject, spki, tail, sigBits, extra } =
+    sq ([ sq (front @ [sha256Rsa, sq [], twoTimes, subject, spki] @ tail)
+        , sha256Rsa, sigBits ] @ extra)
+  fun certFront front =
+    certParts { front = front, subject = sq [], spki = keyInfo, tail = []
+              , sigBits = tlv (3, str 0), extra = [] }
+  fun certSubject subject =
+    certParts { front = [v3, serial1], subject = subject, spki = keyInfo, tail = []
+              , sigBits = tlv (3, str 0), extra = [] }
+  fun certTail (front, tail) =
+    certParts { front = front, subject = sq [], spki = keyInfo, tail = tail
+              , sigBits = tlv (3, str 0), extra = [] }
+  fun certSpki spki =
+    certParts { front = [v3, serial1], subject = sq [], spki = spki, tail = []
+              , sigBits = tlv (3, str 0), extra = [] }
+  fun certEnd (sigBits, extra) =
+    certParts { front = [v3, serial1], subject = sq [], spki = keyInfo, tail = []
+              , sigBits = sigBits, extra = extra }
+
+  fun suiteSerials () =
+    let
+      fun cert body = certFront [v3, tlv (2, bytes body)]
+      fun serial (name, body, value, hex) =
+        let val c = X509.parse (cert body)
+        in checkString name ( value ^ " " ^ hex
+                            , BigInt.toString (X509.serialNumber c) ^ " " ^ X509.serialHex c) end
+        handle X509.X509 m => check (name ^ ": " ^ m) false
+      val minus = BigInt.toString (BigInt.fromInt ~1)
+      val minus = String.substring (minus, 0, 1)       (* BigInt's own sign *)
+    in
+      section "serial numbers";
+      serial ("7f", [0x7F], "127", "7f");
+      serial ("00 80", [0, 0x80], "128", "80");
+      serial ("00", [0], "0", "00");
+      serial ("ff is -1", [0xFF], minus ^ "1", "-01");
+      serial ("80 is -128", [0x80], minus ^ "128", "-80");
+      serial ("ff 7f is -129", [0xFF, 0x7F], minus ^ "129", "-81");
+      serial ("ff 00 is -256", [0xFF, 0], minus ^ "256", "-0100");
+      check "empty serial" (rejects (cert []));
+      check "00 05 is not minimal" (rejects (cert [0, 5]));
+      check "ff 80 is not minimal" (rejects (cert [0xFF, 0x80]));
+      check "OCTET STRING as serial" (rejects (certFront [v3, tlv (4, str 1)]))
+    end
+
+  fun suiteStrings () =
+    let
+      fun subject (tag, ns) =
+        certSubject (sq [tlv (0x31, sq [tlv (6, bytes [85, 4, 3]), tlv (tag, bytes ns)])])
+      fun reads name (tag, ns, expected) =
+        checkString name (expected, cnOf (X509.parse (subject (tag, ns)))
+                                    handle X509.X509 m => "X509 " ^ m)
+      fun bad name (tag, ns) = check name (rejects (subject (tag, ns)))
+      val chars = List.map Char.ord o String.explode
+    in
+      section "attribute value strings";
+      reads "BMPString" (30, [0, 65, 0, 66], "AB");
+      reads "BMPString U+20AC" (30, [0x20, 0xAC], "\226\130\172");
+      reads "BMPString surrogate pair U+1F600" (30, [0xD8, 0x3D, 0xDE, 0], "\240\159\152\128");
+      reads "UniversalString U+1F600" (28, [0, 1, 0xF6, 0], "\240\159\152\128");
+      reads "TeletexString is Latin-1" (20, [65, 0xE9], "A\195\169");
+      reads "UTF8String" (12, [0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80], "\195\169\240\159\152\128");
+      reads "PrintableString" (19, chars "*.a-B & (c)", "*.a-B & (c)");
+      reads "IA5String" (22, chars "a@b_c", "a@b_c");
+      reads "a value that is no string stays raw" (3, [0, 0xFF], "\000\255");
+      bad "odd BMPString" (30, [0, 65, 0]);
+      bad "lone surrogate in a BMPString" (30, [0xD8, 0x3D, 0, 65]);
+      bad "lone surrogate at the end of a BMPString" (30, [0xD8, 0x3D]);
+      bad "UniversalString of 5 octets" (28, [0, 0, 0, 65, 0]);
+      bad "UniversalString over 10FFFF" (28, [0, 0x11, 0, 0]);
+      bad "UniversalString over 31 bits" (28, [0xFF, 0, 0, 0]);
+      bad "UTF8String ff" (12, [0xFF]);
+      bad "UTF8String overlong" (12, [0xC0, 0x80]);
+      bad "UTF8String surrogate" (12, [0xED, 0xA0, 0x80]);
+      bad "UTF8String truncated" (12, [65, 0xE2, 0x82]);
+      bad "PrintableString with @" (19, chars "a@b");
+      bad "IA5String with a high octet" (22, [0xE9])
+    end
+
+  fun suiteStrictDer () =
+    let
+      fun bad name der = check name (rejects der)
+      fun good name der = check name (not (rejects der))
+      fun extn (arc, parts) = sq (tlv (6, bytes [85, 29, arc]) :: parts)
+      fun octets s = tlv (4, s)
+      fun bc parts = extn (19, [octets (sq parts)])
+      val true' = tlv (1, str 255)
+      fun exts es = tlv (0xA3, sq es)
+      fun v3Tail tail = certTail ([v3, serial1], tail)
+      fun constraints parts = X509.basicConstraints (X509.parse (v3Tail [exts [bc parts]]))
+      val plain = certEnd (tlv (3, str 0), [])
+      (* the same certificate with its outer length in more octets than needed *)
+      fun longLen lenOctets =
+        str 0x30 ^ bytes lenOctets ^ String.extract (plain, 2, NONE)
+      val n = String.size plain - 2
+    in
+      section "strict DER and types";
+      checkBool "the base certificate has a short length" (true, n < 128);
+      good "base certificate" plain;
+      bad "length 81 xx under 128" (longLen [0x81, n]);
+      bad "length 82 00 xx" (longLen [0x82, 0, n]);
+      bad "30 81 02 05 00" (bytes [0x30, 0x81, 2, 5, 0]);
+      bad "SET as Certificate" (str 0x31 ^ String.extract (plain, 1, NONE));
+      bad "fourth element in Certificate" (certEnd (tlv (3, str 0), [tlv (5, "")]));
+      bad "OCTET STRING as signature" (certEnd (tlv (4, str 0), []));
+      bad "signature without the unused-bits octet" (certEnd (tlv (3, ""), []));
+      bad "signature with unused bits" (certEnd (tlv (3, bytes [4, 0xF0]), []));
+      bad "signature with 9 unused bits" (certEnd (tlv (3, bytes [9, 0]), []));
+      bad "version 4" (certFront [tlv (0xA0, tlv (2, str 3)), serial1]);
+      bad "negative version" (certFront [tlv (0xA0, tlv (2, str 255)), serial1]);
+      good "no version" (certFront [serial1]);
+      bad "SPKI without a key" (certSpki (sq [sq [oidPkcs1 1]]));
+      bad "OCTET STRING as OID" (certSpki (sq [sq [tlv (4, bytes [42, 3])], tlv (3, str 0)]));
+      bad "OID arc with leading zeros"
+        (certSpki (sq [sq [tlv (6, bytes [42, 0x80, 3])], tlv (3, str 0)]));
+      bad "OCTET STRING as time"
+        (sq [ sq [ v3, serial1, sha256Rsa, sq []
+                 , sq [tlv (0x97, "260622004517Z"), tlv (23, "270622004517Z")]
+                 , sq [], keyInfo ]
+            , sha256Rsa, tlv (3, str 0) ]);
+
+      good "unique identifiers before the extensions"
+        (v3Tail [tlv (0x81, bytes [0, 1]), tlv (0x82, bytes [0, 1]), exts [bc []]]);
+      bad "extensions before a unique identifier"
+        (v3Tail [exts [bc []], tlv (0x82, bytes [0, 1])]);
+      bad "two extension lists" (v3Tail [exts [bc []], exts []]);
+      bad "stray element after the SPKI" (v3Tail [tlv (5, "")]);
+      bad "extensions in a v1 certificate" (certTail ([serial1], [exts [bc []]]));
+      bad "extensions in a v2 certificate"
+        (certTail ([tlv (0xA0, tlv (2, str 1)), serial1], [exts [bc []]]));
+      bad "the same extension twice" (v3Tail [exts [bc [true'], bc []]]);
+      bad "critical = 01" (v3Tail [exts [extn (19, [tlv (1, str 1), octets (sq [])])]]);
+      bad "BOOLEAN of two octets"
+        (v3Tail [exts [extn (19, [tlv (1, bytes [255, 255]), octets (sq [])])]]);
+      good "critical = 00" (v3Tail [exts [extn (19, [tlv (1, str 0), octets (sq [])])]]);
+      bad "extension value that is no OCTET STRING" (v3Tail [exts [extn (19, [sq []])]]);
+      bad "extension with a fourth element"
+        (v3Tail [exts [extn (19, [true', octets (sq []), tlv (5, "")])]]);
+
+      check "basicConstraints CA, pathLen 3"
+        (constraints [true', tlv (2, str 3)] = SOME { ca = true, pathLen = SOME 3 });
+      check "basicConstraints empty"
+        (constraints [] = SOME { ca = false, pathLen = NONE });
+      check "basicConstraints CA = 01 is not a CA" (constraints [tlv (1, str 1)] = NONE);
+      check "basicConstraints with a negative pathLen"
+        (constraints [true', tlv (2, str 255)] = NONE)
+    end
+
   fun suitePssParams () =
     let
       fun ctx (n, body) = tlv (0xA0 + n, body)
@@ -432,6 +586,9 @@ struct
     ; suiteHostileChains ()
     ; suiteTimeForms ()
     ; suiteDerBounds ()
+    ; suiteSerials ()
+    ; suiteStrings ()
+    ; suiteStrictDer ()
     ; suitePssParams ()
     ; suiteTimeCompare ()
     ; suitePemMulti () )

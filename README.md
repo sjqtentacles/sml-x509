@@ -20,7 +20,9 @@ It is the PKI capstone of the sjqtentacles ecosystem, sitting on top of
   number, signature algorithm, issuer / subject distinguished names, validity
   (UTCTime *and* GeneralizedTime), subjectPublicKeyInfo, and the common v3
   extensions — **basicConstraints, keyUsage, extKeyUsage, subjectAltName,
-  authority/subjectKeyIdentifier**.
+  authority/subjectKeyIdentifier**. Input that is not strict DER, or has a wrong
+  ASN.1 type, an extra element or a repeated extension, raises `X509`. Name
+  attributes come out as UTF-8 whatever string type the certificate used.
 - **RSA signature verification** — `verifySignature {cert, issuer}` checks the
   certificate's signature against the issuer's RSA public key. Both
   **RSASSA-PKCS1-v1_5** and **RSASSA-PSS** are supported; the hash and (for PSS)
@@ -154,7 +156,7 @@ dates, SAN, basicConstraints, keyUsage/extKeyUsage), that RSA signatures
 **verify TRUE against the real issuer keys** (PKCS#1 v1.5 and PSS), that a
 tampered tbsCertificate and a tampered signature both verify **FALSE**, that an
 expired certificate is rejected given an injected "now" past `notAfter`, and
-that a full chain validates — **113 checks, identical under MLton and Poly/ML**.
+that a full chain validates — **179 checks, identical under MLton and Poly/ML**.
 
 ## Build
 
